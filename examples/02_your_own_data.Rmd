@@ -1,0 +1,230 @@
+---
+title: "Analysing your own data with mGPT"
+output: github_document
+---
+
+```{r setup, include = FALSE}
+# Run everything from the repository folder, so that paths are the same as in the README.
+knitr::opts_knit$set(root.dir = "..")
+knitr::opts_chunk$set(fig.width = 6, fig.height = 4)
+```
+
+This example walks through a typical analysis: a file with one row per patient, a
+survival time, an event indicator and the expression of many genes. Real data cannot be
+shared here, so we first simulate a data set in that format and save it as a CSV file.
+To analyse your own data, start at "Read the data" and point `read.csv()` at your file.
+
+The steps are:
+
+1. read the data and check it;
+2. split the patients into a training and a test set;
+3. fit mGPT, and the log-normal AFT model for comparison, with three chains each;
+4. check convergence;
+5. compare the fit of the two models and look at the selected genes;
+6. predict survival for the test patients.
+
+## Load the code
+
+```{r}
+for (file in list.files("R", full.names = TRUE)) source(file)
+```
+
+## A simulated data set in the usual format
+
+200 patients and 300 genes. Genes come in correlated groups of ten, as genes in a pathway
+often do, and five of them affect survival. Times are in days and about a quarter of the
+patients are censored.
+
+```{r}
+set.seed(2026)
+n_patients <- 200
+n_genes <- 300
+
+# Correlated expression: each block of 10 genes shares a common factor.
+block_factor <- matrix(rnorm(n_patients * n_genes / 10), n_patients, n_genes / 10)
+expression <- 0.6 * block_factor[, rep(1:(n_genes / 10), each = 10)] +
+  0.8 * matrix(rnorm(n_patients * n_genes), n_patients, n_genes)
+gene_names <- sprintf("GENE%03d", 1:n_genes)
+colnames(expression) <- gene_names
+
+# Five genes, in different blocks, affect survival.
+effect <- setNames(rep(0, n_genes), gene_names)
+effect[c("GENE001", "GENE021", "GENE041", "GENE061", "GENE081")] <- c(0.8, -0.8, 0.6, -0.6, 0.5)
+
+# G(log T) = x'beta + epsilon, with a curved G: the log event time is G^{-1}(x'beta + epsilon).
+z <- as.vector(scale(expression) %*% effect) + rnorm(n_patients)
+log_days <- 5.5 + 0.8 * sign(z) * abs(z)^(1/2)                 # true G is a signed square
+log_censoring <- rnorm(n_patients, 6.5, 0.7)
+
+simulated <- data.frame(
+  patient_id = sprintf("P%03d", 1:n_patients),
+  time = round(exp(pmin(log_days, log_censoring))) + 1,        # whole days, at least 1
+  status = as.numeric(log_days <= log_censoring),               # 1 = event, 0 = censored
+  expression
+)
+
+my_file <- file.path(tempdir(), "my_survival_data.csv")
+write.csv(simulated, my_file, row.names = FALSE)
+```
+
+## Read the data
+
+This is where an analysis of your own data starts. The file needs a survival time, an
+event indicator (1 = event observed, 0 = censored) and one column per covariate.
+
+```{r}
+data <- read.csv(my_file)
+dim(data)
+data[1:5, 1:6]
+```
+
+Some checks before fitting. mGPT needs positive times, a 0/1 status and no missing
+values.
+
+```{r}
+stopifnot(all(data$time > 0), all(data$status %in% c(0, 1)))
+data <- data[complete.cases(data), ]
+table(status = data$status)
+summary(data$time)
+
+gene_columns <- grep("^GENE", names(data), value = TRUE)
+length(gene_columns)
+```
+
+## Split into training and test patients
+
+We keep 75% of the events and 75% of the censored patients for training, and use the rest
+to check the predictions.
+
+```{r}
+set.seed(1)
+events   <- which(data$status == 1)
+censored <- which(data$status == 0)
+train <- sort(c(sample(events, round(0.75 * length(events))),
+                sample(censored, round(0.75 * length(censored)))))
+test <- setdiff(seq_len(nrow(data)), train)
+```
+
+The horseshoe prior treats all covariates alike, so each gene is standardised. The means
+and standard deviations come from the training patients only, and the same values are
+applied to the test patients.
+
+```{r}
+X_train <- scale(as.matrix(data[train, gene_columns]))
+centre <- attr(X_train, "scaled:center")
+spread <- attr(X_train, "scaled:scale")
+X_test <- scale(as.matrix(data[test, gene_columns]), center = centre, scale = spread)
+```
+
+## Fit the models
+
+Three chains per model, each from its own seed. For a real analysis use longer runs; the
+paper uses 5,000 burn-in iterations and 50,000 kept, thinned by 10.
+
+```{r}
+run_chains <- function(model) {
+  fits <- list()
+  for (chain in 1:3) {
+    set.seed(100 * chain)
+    fits[[chain]] <- fit_mgpt(data$time[train], data$status[train], X_train, model = model,
+                              n_burnin = 2000, n_iter = 10000, thin = 5)
+  }
+  fits
+}
+mgpt_chains <- run_chains("mgpt")
+aft_chains  <- run_chains("lognormal_aft")
+
+mgpt <- combine_chains(mgpt_chains)
+aft  <- combine_chains(aft_chains)
+```
+
+## Check convergence
+
+The criterion of the paper: split R-hat at most 1.01 and bulk effective sample size at
+least 400, for every coefficient. If a check fails, run longer chains.
+
+```{r}
+if (requireNamespace("posterior", quietly = TRUE)) {
+  check_chains <- function(chains) {
+    per_gene <- sapply(seq_along(gene_columns), function(j) {
+      draws <- sapply(chains, function(f) f$beta_draws[, j])      # iterations x chains
+      c(rhat = posterior::rhat(draws), ess = posterior::ess_bulk(draws))
+    })
+    c(largest_rhat = max(per_gene["rhat", ]), smallest_ess = min(per_gene["ess", ]))
+  }
+  round(rbind(mGPT = check_chains(mgpt_chains), AFT = check_chains(aft_chains)), 3)
+}
+```
+
+## Which model fits better?
+
+Smaller WAIC and DIC mean a better fit to the training data.
+
+```{r}
+data.frame(model = c("mGPT", "log-normal AFT"),
+           WAIC = round(c(mgpt$waic$waic, aft$waic$waic), 1),
+           DIC  = round(c(mgpt$dic$dic, aft$dic$dic), 1))
+```
+
+## Selected genes
+
+The genes chosen by the 2-means rule, with their posterior means, 95% intervals and the
+posterior probability that the effect is positive (a positive coefficient means longer
+survival). Five genes truly matter here: GENE001, GENE021, GENE041, GENE061 and GENE081.
+
+```{r}
+set.seed(1)
+select_variables(mgpt)$table
+```
+
+## The estimated transformation
+
+```{r}
+grid <- seq(min(log(data$time[train])), max(log(data$time[train])), length.out = 200)
+G_hat <- estimate_G(mgpt, grid)
+plot(G_hat$log_time, G_hat$mean, type = "l", lwd = 2, ylim = range(G_hat$lower, G_hat$upper),
+     xlab = "log time (days)", ylab = "G(log time)")
+polygon(c(grid, rev(grid)), c(G_hat$lower, rev(G_hat$upper)), col = "#0000FF22", border = NA)
+```
+
+A straight line here would mean that the log-normal AFT model is adequate; the bend shows
+what mGPT adds.
+
+## Predictions for the test patients
+
+Predicted survival curves for three test patients:
+
+```{r}
+times <- seq(30, 1500, by = 30)
+survival_test <- predict_survival(mgpt, X_test, times)
+matplot(times, t(survival_test[1:3, ]), type = "l", lty = 1, lwd = 2,
+        xlab = "days", ylab = "survival probability", ylim = c(0, 1))
+legend("topright", data$patient_id[test][1:3], lty = 1, lwd = 2, col = 1:3, bty = "n")
+```
+
+The concordance index measures how well the predicted risk orders the test patients
+(0.5 is chance, 1 is perfect). As in the paper, the risk score is minus x'beta, with beta at
+its posterior mean.
+
+```{r}
+if (requireNamespace("survival", quietly = TRUE)) {
+  concordance_of <- function(fit) {
+    risk <- -as.vector(X_test %*% fit$beta_mean)
+    survival::concordance(survival::Surv(data$time[test], data$status[test]) ~ risk,
+                          reverse = TRUE)$concordance
+  }
+  round(c(mGPT = concordance_of(mgpt), AFT = concordance_of(aft)), 3)
+}
+```
+
+For the test patients whose event was observed, the predicted log event time can be
+compared with the observed one:
+
+```{r}
+observed <- data$status[test] == 1
+predicted_log_days <- predict_median_log_time(mgpt, X_test[observed, ])
+plot(log(data$time[test][observed]), predicted_log_days,
+     xlab = "observed log time (days)", ylab = "predicted log time (days)")
+abline(0, 1, lty = 2)
+mean((predicted_log_days - log(data$time[test][observed]))^2)   # mean squared prediction error
+```
